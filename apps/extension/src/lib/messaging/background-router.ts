@@ -1,4 +1,4 @@
-import { loadNetworkSettings, saveNetworkSettings, describeNetwork, fetchConnectionInfo, NETWORK_PRESETS, type NetworkPreset, type WalletManager, type NetworkSettings, type KeyValueStore, type VtxoOutpoint, type CachedWalletOverview } from '@inscrib3/core';
+import { loadNetworkSettings, saveNetworkSettings, loadAutoLockDuration, saveAutoLockDuration, autoLockMinutes, isAutoLockDuration, type AutoLockDuration, describeNetwork, fetchConnectionInfo, NETWORK_PRESETS, type NetworkPreset, type WalletManager, type NetworkSettings, type KeyValueStore, type VtxoOutpoint, type CachedWalletOverview } from '@inscrib3/core';
 import { isInternalMethod, isInternalSender, isRpcMethod, type AnyRequest, type InternalResponse } from './protocol.js';
 import { connect, isConnected, getConnectedOrigins, revoke } from '../permissions/origin-permissions.js';
 import { nextApprovalId, requestApproval, resolveApproval, TooManyApprovalsError, type ApprovalRequest } from '../approval/approval-manager.js';
@@ -49,6 +49,8 @@ export class BackgroundRouter {
   private readonly overviewCache = new OverviewCache();
   // One unlock window serves every request that arrives while locked.
   private unlockWindow: { approvalId: string; unlocked: Promise<boolean> } | null = null;
+  // Read once per worker lifetime: activity reschedules on every message.
+  private autoLockDuration: AutoLockDuration | null = null;
 
   constructor(private readonly manager: WalletManager, private readonly store: KeyValueStore) {
     this.manager.onIncomingFunds((funds) => {
@@ -79,6 +81,15 @@ export class BackgroundRouter {
         void this.manager.lock().then(() => broadcastEvent('lock'));
       }
     });
+  }
+
+  private async _getAutoLockDuration(): Promise<AutoLockDuration> {
+    this.autoLockDuration ??= await loadAutoLockDuration(this.store);
+    return this.autoLockDuration;
+  }
+
+  private async _scheduleAutoLock(): Promise<void> {
+    scheduleAutoLock(autoLockMinutes(await this._getAutoLockDuration()));
   }
 
   // Persisted so a service-worker restart mid-approval doesn't drop the answer.
@@ -261,7 +272,7 @@ export class BackgroundRouter {
     // Only activity in the wallet's own windows extends auto-lock (approving a
     // app request included): a connected page that polls can't keep it open.
     if (method !== 'wallet_lock' && this.manager.isUnlocked() && internal) {
-      scheduleAutoLock();
+      await this._scheduleAutoLock();
     }
 
     // Broadcasts are awaited: an MV3 worker can be torn down once it looks idle.
@@ -279,7 +290,7 @@ export class BackgroundRouter {
       case 'wallet_create': {
         const { mnemonic, password } = params as { mnemonic: string; password: string };
         await this.manager.create(mnemonic, password);
-        scheduleAutoLock();
+        await this._scheduleAutoLock();
         await broadcastEvent('unlock');
         return ok(id, true);
       }
@@ -287,7 +298,7 @@ export class BackgroundRouter {
       case 'wallet_restore': {
         const { mnemonic, password } = params as { mnemonic: string; password: string };
         await this.manager.restore(mnemonic, password);
-        scheduleAutoLock();
+        await this._scheduleAutoLock();
         await broadcastEvent('unlock');
         return ok(id, true);
       }
@@ -295,7 +306,7 @@ export class BackgroundRouter {
       case 'wallet_unlock': {
         const { password } = params as { password: string };
         await this.manager.unlock(password);
-        scheduleAutoLock();
+        await this._scheduleAutoLock();
         // Unlocking from the main popup also releases requests waiting on the unlock window.
         if (this.unlockWindow) resolveApproval(this.unlockWindow.approvalId, true);
         await broadcastEvent('unlock');
@@ -507,6 +518,19 @@ export class BackgroundRouter {
       case 'wallet_getConnectionInfo':
         return ok(id, await fetchConnectionInfo(await loadNetworkSettings(this.store)));
 
+      case 'wallet_getAutoLockDuration':
+        return ok(id, await this._getAutoLockDuration());
+
+      case 'wallet_setAutoLockDuration': {
+        const { duration } = (params ?? {}) as { duration?: unknown };
+        if (!isAutoLockDuration(duration)) return err(id, 'Invalid auto-lock duration');
+        await saveAutoLockDuration(this.store, duration);
+        this.autoLockDuration = duration;
+        // Already rescheduled above with the old value; re-arm with the new one.
+        if (this.manager.isUnlocked()) await this._scheduleAutoLock();
+        return ok(id, true);
+      }
+
       case 'wallet_setNetworkSettings': {
         const failure = await this._applyNetworkSettings(params as NetworkSettings);
         return failure ? err(id, serverUnreachableAfterSave(failure)) : ok(id, true);
@@ -560,6 +584,8 @@ export class BackgroundRouter {
         const { password } = params as { password: string };
         await this.manager.resetWallet(password);
         cancelAutoLock();
+        // The store was wiped, so the setting is back to its default.
+        this.autoLockDuration = null;
         this.overviewCache.clear();
         await notifyUi('reset');
         return ok(id, true);
