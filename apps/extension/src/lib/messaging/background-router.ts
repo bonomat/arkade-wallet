@@ -76,11 +76,27 @@ export class BackgroundRouter {
     );
 
     browser.alarms.onAlarm.addListener((alarm) => {
-      if (alarm.name === AUTO_LOCK_ALARM_NAME) {
-        this.overviewCache.clear();
-        void this.manager.lock().then(() => broadcastEvent('lock'));
-      }
+      if (alarm.name === AUTO_LOCK_ALARM_NAME) void this._lock();
     });
+
+    // Some browsers (Brave) keep the extension running after the last window
+    // closes, which would leave the wallet unlocked until the app quits.
+    browser.windows.onRemoved.addListener(() => {
+      void this._lockIfNoWindowsLeft();
+    });
+  }
+
+  private async _lock(): Promise<void> {
+    this.overviewCache.clear();
+    await this.manager.lock();
+    cancelAutoLock();
+    await broadcastEvent('lock');
+  }
+
+  private async _lockIfNoWindowsLeft(): Promise<void> {
+    if (!this.manager.isUnlocked()) return;
+    const openWindows = await browser.windows.getAll();
+    if (openWindows.length === 0) await this._lock();
   }
 
   private async _getAutoLockDuration(): Promise<AutoLockDuration> {
@@ -314,10 +330,7 @@ export class BackgroundRouter {
       }
 
       case 'wallet_lock':
-        this.overviewCache.clear();
-        await this.manager.lock();
-        cancelAutoLock();
-        await broadcastEvent('lock');
+        await this._lock();
         return ok(id, true);
 
       // --- Wallet reads ---

@@ -13,6 +13,7 @@ let alarmsCreated: number;
 let alarmDelays: number[];
 let events: string[];
 let windowRemovedListeners: Set<(windowId: number) => void>;
+let browserWindowsLeft: number;
 let store: KeyValueStore;
 
 function area(map: () => Map<string, unknown>) {
@@ -39,6 +40,7 @@ function area(map: () => Map<string, unknown>) {
       windowsOpened.push(url);
       return { id: windowsOpened.length };
     },
+    getAll: async () => Array.from({ length: browserWindowsLeft }, (_, i) => ({ id: i + 1 })),
     onRemoved: {
       addListener: (fn: (windowId: number) => void) => windowRemovedListeners.add(fn),
       removeListener: (fn: (windowId: number) => void) => windowRemovedListeners.delete(fn),
@@ -130,6 +132,7 @@ beforeEach(() => {
   alarmDelays = [];
   events = [];
   windowRemovedListeners = new Set();
+  browserWindowsLeft = 1;
   reconnectFails = false;
   calls.length = 0;
   activeAccount = { seedId: 0, index: 0 };
@@ -221,6 +224,33 @@ describe('BackgroundRouter auto-lock duration', () => {
     connect(DAPP);
     expect((await send('wallet_setAutoLockDuration', { duration: 'forever' }, page)).error).toMatch(/not available to web pages/);
     expect((await send('wallet_getAutoLockDuration', undefined, internal)).result).toBe('1h');
+  });
+});
+
+describe('BackgroundRouter last window closed', () => {
+  async function closeAWindow(): Promise<void> {
+    closeWindow(99);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  test('locks the wallet when the last browser window closes', async () => {
+    browserWindowsLeft = 0;
+    await closeAWindow();
+    expect(calls).toContain('lock');
+    expect(events).toContain('lock');
+  });
+
+  test('stays unlocked while another window is open', async () => {
+    browserWindowsLeft = 1;
+    await closeAWindow();
+    expect(calls).not.toContain('lock');
+  });
+
+  test('does nothing when already locked', async () => {
+    unlocked = false;
+    browserWindowsLeft = 0;
+    await closeAWindow();
+    expect(calls).not.toContain('lock');
   });
 });
 
